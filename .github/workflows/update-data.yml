@@ -41,8 +41,20 @@ jobs:
           # Every pipelines/<source>/source.env is a source (build-index checks this matches SOURCES).
           # One with a FROZEN= line has no reachable upstream: its committed data stays as is, so
           # 'all' skips it and naming it is an error.
-          known=$(grep -L '^FROZEN=' pipelines/*/source.env | cut -d/ -f2 | paste -sd, -)
-          frozen=$(grep -l '^FROZEN=' pipelines/*/source.env | cut -d/ -f2 | paste -sd, -)
+          # grep exits 1 when a file has no FROZEN= line (the normal case) and 2 on a real error, so
+          # test each file and fail only on the latter, with none, one or every source frozen.
+          known_ids=(); frozen_ids=()
+          for env in pipelines/*/source.env; do
+            id=$(basename "$(dirname "$env")")
+            rc=0; grep -q '^FROZEN=' "$env" || rc=$?
+            case $rc in
+              0) frozen_ids+=("$id") ;;
+              1) known_ids+=("$id") ;;
+              *) echo "::error::cannot read $env" >&2; exit 1 ;;
+            esac
+          done
+          known=$(IFS=,; echo "${known_ids[*]}")
+          frozen=$(IFS=,; echo "${frozen_ids[*]}")
           # Ids may be separated by commas and/or any whitespace ("az mecm", one per line). Blank or
           # 'all' means every source; ' , ' has no ids and fails.
           sources=$(jq -cn --arg w "$WANT" --arg k "$known" --arg z "$frozen" '($k | split(",")) as $known
