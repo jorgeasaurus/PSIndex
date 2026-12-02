@@ -8,7 +8,12 @@ set -euo pipefail
 id=${1:?usage: pipelines/refresh.sh <source>}
 cd "$(dirname "$0")/.."
 # shellcheck source=/dev/null
+FROZEN=
 source "pipelines/$id/source.env"
+if [ -n "$FROZEN" ]; then
+  echo "refresh.sh: $id is frozen ($FROZEN); data/$id/ is left as committed" >&2
+  exit 1
+fi
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 if [ ${#SPARSE[@]} -gt 0 ]; then
   git clone --depth 1 --filter=blob:none --sparse "$REPO" "$work/docs"
