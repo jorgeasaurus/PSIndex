@@ -7,7 +7,7 @@ One searchable reference for Microsoft Graph, Azure, Entra, Exchange/Teams/Share
 | Microsoft Graph (`Microsoft.Graph.*`, v1.0 + beta) | ~27,300 | [microsoftgraph-docs-powershell](https://github.com/MicrosoftDocs/microsoftgraph-docs-powershell) |
 | Azure (`Az.*`) | ~8,800 | [azure-docs-powershell](https://github.com/MicrosoftDocs/azure-docs-powershell) |
 | Microsoft Entra (`Microsoft.Entra.*`) | ~600 | [entra-powershell](https://github.com/microsoftgraph/entra-powershell) |
-| Exchange, Teams, SharePoint, Skype, Whiteboard | ~3,000 | [office-docs-powershell](https://github.com/MicrosoftDocs/office-docs-powershell) |
+| Exchange, Teams, SharePoint, Skype, Whiteboard | ~3,000 | [office-docs-powershell](https://github.com/MicrosoftDocs/office-docs-powershell) (private since 2026-11-30; data frozen at its last refresh) |
 | Configuration Manager (MECM) | ~1,200 | [sccm-docs-powershell-ref](https://github.com/MicrosoftDocs/sccm-docs-powershell-ref) |
 
 It replaces five single-product sites: MgGraphIndex, AzIndex, EntraIndex, ExchIndex and MecmIndex. (Error codes are out of scope; ErrorIndex stays its own site.)
@@ -89,6 +89,8 @@ python3 scripts/check-shrink.py mecm   # refuses a refresh that lost more than 1
 ```
 
 `.github/workflows/update-data.yml` runs the same script daily for every source, or on demand from the Actions tab (input `sources`: `all`, or ids separated by commas or spaces, e.g. `graph,mecm` or `graph mecm`). A new source needs `pipelines/<id>/` (a `parse_docs.py` and a `source.env`), its `data/<id>/`, and an entry in `SOURCES` in `scripts/build-index.ts`; the build fails if those three disagree.
+
+A source whose `source.env` has a `FROZEN=` line has no reachable upstream: the workflow skips it under `all`, naming it fails the plan, `refresh.sh` refuses it, and its committed `data/<id>/` stays as is. Exchange is frozen because `MicrosoftDocs/office-docs-powershell` stopped being public after 2026-11-30; delete the `FROZEN=` line when a public source exists.
 
 A parser that finds no cmdlets fails the run. A source's version is the one found this run, else the last committed one (with a warning), else the run fails (`pipelines/common.py` `source_version`).
 
