@@ -5190,6 +5190,7 @@
   "New-AzNetworkSecurityPerimeterProfile": "Create a network profile.",
   "New-AzNetworkSecurityRuleConfig": "Creates a network security rule configuration.",
   "New-AzNetworkVirtualAppliance": "Create a Network Virtual Appliance resource.",
+  "New-AzNetworkVirtualApplianceLoadBalancerConfiguration": "Creates load balancer settings for a managed NVA or a Permanent Internet Ingress rule.",
   "New-AzNetworkWatcher": "Creates a new Network Watcher resource.",
   "New-AzNetworkWatcherConnectionMonitor": "Creates a connection monitor resource.",
   "New-AzNetworkWatcherConnectionMonitorEndpointObject": "Creates connection monitor endpoint.",
