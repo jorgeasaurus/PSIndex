@@ -7,11 +7,12 @@
 set -euo pipefail
 id=${1:?usage: pipelines/refresh.sh <source>}
 cd "$(dirname "$0")/.."
+unset FROZEN
 # shellcheck source=/dev/null
-FROZEN=
 source "pipelines/$id/source.env"
-if [ -n "$FROZEN" ]; then
-  echo "refresh.sh: $id is frozen ($FROZEN); data/$id/ is left as committed" >&2
+# Frozen is the presence of a FROZEN= line (as update-data.yml tests it), even with an empty reason.
+if [ -n "${FROZEN+set}" ]; then
+  echo "refresh.sh: $id is frozen (${FROZEN:-no reason given}); data/$id/ is left as committed" >&2
   exit 1
 fi
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
