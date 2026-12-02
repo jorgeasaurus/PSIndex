@@ -57,7 +57,7 @@ jobs:
           frozen=$(IFS=,; echo "${frozen_ids[*]}")
           # Ids may be separated by commas and/or any whitespace ("az mecm", one per line). Blank or
           # 'all' means every source; ' , ' has no ids and fails.
-          sources=$(jq -cn --arg w "$WANT" --arg k "$known" --arg z "$frozen" '($k | split(",")) as $known
+          sources=$(jq -cn --arg w "$WANT" --arg k "$known" --arg z "$frozen" '($k | split(",") | map(select(length > 0))) as $known
             | ($z | split(",") | map(select(length > 0))) as $frozen
             | ([$w | ascii_downcase | splits("[,\\s]+") | select(length > 0)] | unique) as $ids
             | (if ($w | test("^\\s*$")) or $ids == ["all"] then $known else $ids end) as $want
