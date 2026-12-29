@@ -97,6 +97,27 @@ async function runMcp(base, check) {
   const tooLarge = await post(base, JSON.stringify({ jsonrpc: '2.0', id: 21, method: 'tools/list', params: { pad: 'x'.repeat(40_000) } }));
   check(tooLarge.status === 413 && tooLarge.body?.error?.code === -32600 && !corsGaps(tooLarge.headers).length, 'mcp 413 with CORS for an oversized body', `status ${tooLarge.status} ${tooLarge.text.slice(0, 160)}`);
 
+  const chunkedBody = new ReadableStream({
+    start(controller) {
+      const payload = new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', id: 24, method: 'tools/list', params: { pad: 'x'.repeat(40_000) } }));
+      for (let offset = 0; offset < payload.byteLength; offset += 8192) {
+        controller.enqueue(payload.subarray(offset, offset + 8192));
+      }
+      controller.close();
+    },
+  });
+  const chunkedRes = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: ACCEPT },
+    body: chunkedBody,
+    duplex: 'half',
+    signal: AbortSignal.timeout(60000),
+  });
+  const chunkedText = await chunkedRes.text();
+  let chunkedJson = null;
+  try { chunkedJson = chunkedText.trim() ? JSON.parse(chunkedText) : null; } catch { /* ignore */ }
+  check(chunkedRes.status === 413 && chunkedJson?.error?.code === -32600 && !corsGaps(chunkedRes.headers).length, 'mcp 413 with CORS for an oversized chunked body without Content-Length', `status ${chunkedRes.status} ${chunkedText.slice(0, 160)}`);
+
   const notification = await post(base, { jsonrpc: '2.0', method: 'notifications/initialized' }, headers);
   check(notification.status === 202 && !notification.text && !corsGaps(notification.headers).length, 'mcp 202 for a notification', `status ${notification.status} ${notification.text.slice(0, 160)}`);
 

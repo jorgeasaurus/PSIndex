@@ -171,17 +171,53 @@ function withCors(res: Response): Response {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
+function payloadTooLarge(): Response {
+  return withCors(new Response(JSON.stringify({
+    jsonrpc: '2.0',
+    error: { code: -32600, message: 'Request body too large.' },
+    id: null,
+  }), { status: 413, headers: { 'content-type': 'application/json' } }));
+}
+
+/**
+ * Reads a request body up to `maxBytes` bytes without trusting `Content-Length` (which can be
+ * omitted, chunked, or non-numeric). Returns `null` as soon as the actual byte count exceeds
+ * `maxBytes`, cancelling the stream before parsing.
+ */
+async function readBoundedRequest(request: Request, maxBytes: number): Promise<Request | null> {
+  if (!request.body || request.method === 'GET' || request.method === 'HEAD') return request;
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const headers = new Headers(request.headers);
+  headers.delete('transfer-encoding');
+  headers.set('content-length', String(total));
+  return new Request(request.url, { method: request.method, headers, body });
+}
+
 /** `origin` is the one the client called, which result urls point at. */
 export function handleMcp(request: Request, origin: string, limiter: RateLimiter = defaultRateLimiter): Promise<Response> | Response {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-  const contentLength = Number(request.headers.get('content-length') ?? 0);
-  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
-    return withCors(new Response(JSON.stringify({
-      jsonrpc: '2.0',
-      error: { code: -32600, message: 'Request body too large.' },
-      id: null,
-    }), { status: 413, headers: { 'content-type': 'application/json' } }));
-  }
   const rate = limiter.check(clientKey(request));
   if (!rate.allowed) {
     return withCors(new Response(JSON.stringify({
@@ -196,10 +232,24 @@ export function handleMcp(request: Request, origin: string, limiter: RateLimiter
       },
     }));
   }
+  const contentLength = Number(request.headers.get('content-length') ?? 0);
+  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) return payloadTooLarge();
   return dispatch(request, origin);
 }
 
 async function dispatch(request: Request, origin: string): Promise<Response> {
+  let bounded: Request | null;
+  try {
+    bounded = await readBoundedRequest(request, MAX_BODY_BYTES);
+  } catch (e) {
+    console.error('[psindex] mcp', e);
+    return withCors(new Response(JSON.stringify({
+      jsonrpc: '2.0',
+      error: { code: -32603, message: 'Internal server error' },
+      id: null,
+    }), { status: 500, headers: { 'content-type': 'application/json' } }));
+  }
+  if (!bounded) return payloadTooLarge();
   const server = createServer(origin);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
@@ -207,7 +257,7 @@ async function dispatch(request: Request, origin: string): Promise<Response> {
   });
   try {
     await server.connect(transport);
-    return withCors(await transport.handleRequest(request));
+    return withCors(await transport.handleRequest(bounded));
   } catch (e) {
     console.error('[psindex] mcp', e);
     return withCors(new Response(JSON.stringify({
