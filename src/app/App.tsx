@@ -82,6 +82,7 @@ function Search() {
   const [showFilters, setShowFilters] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [client] = useState(() => new SearchClient({ onResults: setResults, onLoadError: setLoadError }));
+  useEffect(() => () => client.terminate(), [client]);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);

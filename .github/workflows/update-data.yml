@@ -31,7 +31,7 @@ jobs:
     outputs:
       sources: ${{ steps.pick.outputs.sources }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: pick
         shell: bash
         # The input arrives as data in the environment, never spliced into the script.
@@ -78,9 +78,9 @@ jobs:
       matrix:
         source: ${{ fromJson(needs.plan.outputs.sources) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -90,7 +90,7 @@ jobs:
       - name: Refuse partial refreshes
         run: python3 scripts/check-shrink.py ${{ matrix.source }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -100,7 +100,7 @@ jobs:
       - name: Refuse data the index build rejects
         run: npm ci && npm run index
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: data-${{ matrix.source }}
           path: data/${{ matrix.source }}
@@ -115,11 +115,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: refreshed
 
@@ -150,7 +150,7 @@ jobs:
       # The push below uses GITHUB_TOKEN, which does not trigger ci.yml, yet Vercel deploys it.
       # So the combined refreshed data passes the same gate as a PR (npm run verify, which ci.yml
       # runs too); if upstream docs moved a cmdlet the suite relies on, nothing ships until fixed.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: steps.apply.outputs.changed == 'true'
         with:
           node-version: 22
@@ -175,4 +175,6 @@ jobs:
           git commit -m "chore(data): refresh ${changed}"
           # Push exactly the tree tested above. If main moved meanwhile the push is rejected (not a
           # fast-forward) and the run fails; the next run refreshes and tests against the new main.
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF_NAME}"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${auth_header}" \
+            push "https://github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF_NAME}"

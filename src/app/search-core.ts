@@ -90,38 +90,54 @@ function literalScore(tt: string, L: Loaded, i: number): number {
   return 0;
 }
 
-/** Edits a typo may contain: none below 5 letters, one up to 10, two beyond. */
-const typoBudget = (len: number) => (len < 5 ? 0 : len <= 10 ? 1 : 2);
+/** Guardrails capping multi-word and fuzzy typo work per search (shared by worker and /mcp). */
+export const MAX_QUERY_TOKENS = 8;
+export const MAX_TYPO_TOKENS = 2;
+export const MAX_TYPO_QUERY_TOKENS = 4;
+export const MAX_TYPO_TOKEN_LENGTH = 64;
+export const MAX_TYPO_CHECKS = 60_000;
+
+/** Edits a typo may contain: none below 5 letters or above MAX_TYPO_TOKEN_LENGTH, one up to 10, two beyond. */
+const typoBudget = (len: number) => (len < 5 || len > MAX_TYPO_TOKEN_LENGTH ? 0 : len <= 10 ? 1 : 2);
 
 /**
  * Fewest edits (insert, delete, substitute, swap neighbours) turning `t` into some prefix of `s`
- * whose length is within `max` of t's, or max + 1 once it is certainly more. One table, so every
- * prefix length is checked in a single pass.
+ * whose length is within `max` of t's, or max + 1 once it is certainly more. Banded around the
+ * main diagonal (`|i - j| <= max`) so each row inspects at most `2 * max + 1` cells.
  */
 function prefixDistance(t: string, s: string, max: number): number {
+  const inf = max + 1;
+  if (s.length + max < t.length) return inf;
   // Within max edits, one of t's first max+1 letters must sit among s's first 2*max+1: a cheap
   // test that rejects almost every candidate before the table is built.
   const head = s.slice(0, 2 * max + 1);
   let near = false;
   for (let k = 0; k <= max && k < t.length && !near; k++) near = head.includes(t[k]);
-  if (!near) return max + 1;
+  if (!near) return inf;
   const cols = Math.min(s.length, t.length + max);
-  let prev2: number[] = [];
-  let prev = Array.from({ length: cols + 1 }, (_, j) => j);
+  let prev2 = new Int32Array(cols + 1).fill(inf);
+  let prev = new Int32Array(cols + 1).fill(inf);
+  let cur = new Int32Array(cols + 1);
+  for (let j = 0; j <= Math.min(cols, max); j++) prev[j] = j;
   for (let i = 1; i <= t.length; i++) {
-    const cur = [i];
-    let rowMin = i;
-    for (let j = 1; j <= cols; j++) {
+    cur.fill(inf);
+    if (i <= max) cur[0] = i;
+    const lo = Math.max(1, i - max);
+    const hi = Math.min(cols, i + max);
+    let rowMin = cur[0];
+    for (let j = lo; j <= hi; j++) {
       let d = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (t[i - 1] === s[j - 1] ? 0 : 1));
       if (i > 1 && j > 1 && t[i - 1] === s[j - 2] && t[i - 2] === s[j - 1]) d = Math.min(d, prev2[j - 2] + 1);
-      cur.push(d);
+      cur[j] = d;
       if (d < rowMin) rowMin = d;
     }
-    if (rowMin > max) return max + 1;
+    if (rowMin > max) return inf;
+    const tmp = prev2;
     prev2 = prev;
     prev = cur;
+    cur = tmp;
   }
-  let best = max + 1;
+  let best = inf;
   for (let j = Math.max(0, t.length - max); j <= cols; j++) best = Math.min(best, prev[j]);
   return best;
 }
@@ -130,12 +146,11 @@ function prefixDistance(t: string, s: string, max: number): number {
  * A misspelt token: within the typo budget of the start of the name, of the hyphen-free name, or
  * of any word of the noun ("licnse" ~ the License in Set-MgUserLicense).
  */
-function typoScore(tt: string, L: Loaded, i: number): number {
-  const max = typoBudget(tt.length);
+function typoScore(tt: string, flat: string, max: number, L: Loaded, i: number): number {
   if (!max) return 0;
   const name = L.lname[i];
   // Hyphens are compared against the hyphen-free name without them, so a misplaced one costs nothing.
-  let best = prefixDistance(tt.replace(/-/g, ''), L.lflat[i], max);
+  let best = prefixDistance(flat, L.lflat[i], max);
   for (let k = -1; k < L.words[i].length && best > 0; k++) best = Math.min(best, prefixDistance(tt, k < 0 ? name : name.slice(L.words[i][k]), max));
   return best > max ? 0 : 300 - 100 * best - Math.min(60, L.lname[i].length - tt.length);
 }
@@ -162,27 +177,67 @@ function filterOf(L: Loaded, f: Filters): (i: number) => boolean {
 
 export interface Hit { ref: number; score: number; len: number }
 
-/** Ranked hits for one query. No query matches everything, in index order, as the page does. */
+export interface SearchOptions {
+  literal?: boolean;
+  maxTokens?: number;
+  maxTypoTokens?: number;
+  maxTypoChecks?: number;
+}
+
 /**
- * The query's hits under the filters, best first. With `literal`, a token that matches nothing
- * literally gives no hits instead of falling back to typo matching: "the query matches N cmdlets"
- * must not count near misses.
+ * The query's hits under the filters, best first. No query matches everything, in index order,
+ * as the page does. With `literal`, a token that matches nothing literally gives no hits instead
+ * of falling back to typo matching: "the query matches N cmdlets" must not count near misses.
  */
-export function searchHits(all: Loaded[], q: string, filters: Filters, { literal = false } = {}): Hit[] {
-  const tokens = queryTokens(q);
+export function searchHits(
+  all: Loaded[],
+  q: string,
+  filters: Filters,
+  { literal = false, maxTokens = MAX_QUERY_TOKENS, maxTypoTokens = MAX_TYPO_TOKENS, maxTypoChecks = MAX_TYPO_CHECKS }: SearchOptions = {},
+): Hit[] {
+  const rawTokens = queryTokens(q);
+  if (rawTokens.length > maxTokens) return [];
+  const tokens = rawTokens.length > 1 ? [...new Set(rawTokens)] : rawTokens;
   const { sources } = scopeOf(filters.source);
   const scope = all.filter((L) => sources.some((s) => s.id === L.id)).map((L) => ({ L, passes: filterOf(L, filters) }));
   // A token with any literal hit in scope (under the filters) matches literally; one with none is
   // read as a typo. Typo matches never mix with real ones, so an exact name isn't buried in near misses.
-  const typo = tokens.map((t) => !scope.some(({ L, passes }) => L.shard.n.some((_, i) => passes(i) && literalScore(t, L, i) > 0)));
-  if (literal && typo.some(Boolean)) return [];
+  const literalTokens: string[] = [];
+  const typoTokens: string[] = [];
+  for (const t of tokens) {
+    const hasLiteral = scope.some(({ L, passes }) => {
+      for (let i = 0; i < L.shard.n.length; i++) if (passes(i) && literalScore(t, L, i) > 0) return true;
+      return false;
+    });
+    if (hasLiteral) literalTokens.push(t);
+    else typoTokens.push(t);
+  }
+  if (typoTokens.length) {
+    if (literal) return [];
+    // Skip expensive fuzzy scans for long multi-word queries, too many misspelled tokens, or
+    // tokens outside the typo length budget (which can never score > 0).
+    if (typoTokens.length > maxTypoTokens || tokens.length > MAX_TYPO_QUERY_TOKENS) return [];
+    if (typoTokens.some((t) => typoBudget(t.length) === 0)) return [];
+  }
+  const typoPrepared = typoTokens.map((t) => ({ t, flat: t.replace(/-/g, ''), max: typoBudget(t.length) }));
+  let typoChecks = 0;
   const hits: Hit[] = [];
-  for (const { L, passes } of scope) {
+  outer: for (const { L, passes } of scope) {
     for (let i = 0; i < L.shard.n.length; i++) {
       if (!passes(i)) continue;
       let score = tokens.length ? 0 : 1; // no query: everything matches, in index order
-      for (let k = 0; k < tokens.length; k++) {
-        const s = typo[k] ? typoScore(tokens[k], L, i) : literalScore(tokens[k], L, i);
+      // Evaluate literal tokens before typo tokens so rows failing a literal match never run DP.
+      for (let k = 0; k < literalTokens.length; k++) {
+        const s = literalScore(literalTokens[k], L, i);
+        if (!s) { score = 0; break; }
+        score += s;
+      }
+      if (literalTokens.length && !score) continue;
+      for (let k = 0; k < typoPrepared.length; k++) {
+        if (typoChecks >= maxTypoChecks) break outer;
+        typoChecks++;
+        const { t, flat, max } = typoPrepared[k];
+        const s = typoScore(t, flat, max, L, i);
         if (!s) { score = 0; break; }
         score += s;
       }
