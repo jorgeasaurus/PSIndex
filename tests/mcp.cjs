@@ -94,6 +94,9 @@ async function runMcp(base, check) {
   const badJson = await post(base, '{bad');
   check(badJson.status === 400 && badJson.body?.error?.code === -32700 && !corsGaps(badJson.headers).length, 'mcp 400 parse error for invalid JSON', `status ${badJson.status} ${badJson.text.slice(0, 160)}`);
 
+  const tooLarge = await post(base, JSON.stringify({ jsonrpc: '2.0', id: 21, method: 'tools/list', params: { pad: 'x'.repeat(40_000) } }));
+  check(tooLarge.status === 413 && tooLarge.body?.error?.code === -32600 && !corsGaps(tooLarge.headers).length, 'mcp 413 with CORS for an oversized body', `status ${tooLarge.status} ${tooLarge.text.slice(0, 160)}`);
+
   const notification = await post(base, { jsonrpc: '2.0', method: 'notifications/initialized' }, headers);
   check(notification.status === 202 && !notification.text && !corsGaps(notification.headers).length, 'mcp 202 for a notification', `status ${notification.status} ${notification.text.slice(0, 160)}`);
 
@@ -132,6 +135,12 @@ async function runMcp(base, check) {
   const hyphenless = toolData((await call(5, 'search_cmdlets', { query: 'getmguser', limit: 1 })).body);
   check(hyphenless.data?.results?.[0]?.name === 'Get-MgUser', 'mcp search_cmdlets hyphenless query', JSON.stringify(hyphenless.data?.results?.[0] ?? hyphenless.error).slice(0, 200));
 
+  const typo = toolData((await call(22, 'search_cmdlets', { query: 'get-mgsuer', limit: 1 })).body);
+  check(typo.data?.results?.[0]?.name === 'Get-MgUser', 'mcp search_cmdlets single-token typo query', JSON.stringify(typo.data?.results?.[0] ?? typo.error).slice(0, 200));
+
+  const manyTypos = toolData((await call(23, 'search_cmdlets', { query: 'zzzzz1 zzzzz2 zzzzz3', limit: 5 })).body);
+  check(Array.isArray(manyTypos.data?.results) && manyTypos.data.results.length === 0, 'mcp search_cmdlets skips excessive typo tokens cleanly', JSON.stringify(manyTypos).slice(0, 200));
+
   const narrowed = toolData((await call(6, 'search_cmdlets', { query: 'Get-MgUser', module: 'microsoft.graph.users' })).body);
   const narrowedRows = narrowed.data?.results ?? [];
   check(narrowedRows[0]?.name === 'Get-MgUser' && narrowedRows.every((row) => row.module === 'Microsoft.Graph.Users'), 'mcp search_cmdlets module filter', JSON.stringify(narrowedRows.slice(0, 2).map((row) => row.module) ?? narrowed.error).slice(0, 200));
@@ -144,6 +153,7 @@ async function runMcp(base, check) {
     ['punctuation-only query', { query: '---' }, /Input validation error: .*Query needs an ASCII letter or digit; cmdlet names are ASCII\. at query/],
     ['non-ASCII query', { query: 'Получить' }, /Input validation error: .*Query needs an ASCII letter or digit; cmdlet names are ASCII\. at query/],
     ['parameter-only query', { query: '-All' }, /parameters alone \(-All\) match nothing/],
+    ['too many query words', { query: 'one two three four five six seven eight nine' }, /Input validation error: .*Query may contain at most 8 words\. at query/],
     ['empty query', { query: '   ' }, /Input validation error: .* at query/],
     ['limit over 25', { query: 'Get-MgUser', limit: 100 }, /Input validation error: .*<=25 at limit/],
     ['limit 0', { query: 'Get-MgUser', limit: 0 }, /Input validation error: .*>=1 at limit/],
@@ -212,9 +222,29 @@ function freePort() {
   });
 }
 
-if (require.main === module) {
-  const results = [];
-  const check = (ok, name, detail = '') => results.push({ ok: !!ok, name, detail });
+async function runRateLimit(base, check) {
+  const clientA = { 'x-forwarded-for': '198.51.100.10' };
+  const clientB = { 'x-forwarded-for': '198.51.100.11' };
+  const ping = (id, hdrs) => rpc(base, id, 'tools/list', {}, hdrs);
+  const statuses = [];
+  for (let i = 1; i <= 3; i++) statuses.push((await ping(i, clientA)).status);
+  const limited = await ping(4, clientA);
+  check(
+    statuses.every((s) => s === 200)
+      && limited.status === 429
+      && limited.body?.error?.code === -32000
+      && Number(limited.headers.get('retry-after')) >= 1
+      && !corsGaps(limited.headers).length,
+    'mcp 429 with Retry-After and CORS once per-client limit is exceeded',
+    `statuses=${statuses.join(',')} limited=${limited.status} retry-after=${limited.headers.get('retry-after')} ${limited.text.slice(0, 160)}`,
+  );
+  const preflight = await fetch(`${base}/mcp`, { method: 'OPTIONS', headers: clientA });
+  check(preflight.status === 204 && !corsGaps(preflight.headers).length, 'mcp OPTIONS bypasses rate limit', `status ${preflight.status}`);
+  const otherClient = await ping(5, clientB);
+  check(otherClient.status === 200, 'mcp rate limit isolates separate clients', `status ${otherClient.status}`);
+}
+
+async function withServer(extraEnv, fn) {
   let child = null;
   let log = '';
   let stopping = false;
@@ -223,47 +253,56 @@ if (require.main === module) {
     if (/EADDRINUSE/.test(log)) return `port ${port} is already taken; the server exited (${tail})`;
     return `server exited with code ${child.exitCode ?? child.signalCode} (${tail || 'no output'})`;
   };
+  let port = 0;
+  try {
+    // Node's own MODULE_NOT_FOUND trace is too long for the log tail to keep the path.
+    if (!existsSync(join(ROOT, 'dist', 'server', 'entry.mjs'))) throw new Error('dist/server/entry.mjs is missing; run npm run build first');
+    port = await freePort();
+    const base = `http://127.0.0.1:${port}`;
+    child = spawn(process.execPath, ['dist/server/entry.mjs'], {
+      cwd: ROOT,
+      env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), ...extraEnv },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout.on('data', (chunk) => { log += chunk; });
+    child.stderr.on('data', (chunk) => { log += chunk; });
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    // Ready means our child answers initialize; anything else on the port is not the server under test.
+    for (let i = 0; ; i++) {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error(exitReason(port));
+      try {
+        const res = await rpc(base, 0, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'psindex-test', version: '1.0.0' } });
+        if (res.body?.result?.serverInfo?.name === 'psindex') break;
+      } catch { /* not up yet */ }
+      if (i === 79) throw new Error(`server did not answer on ${base}/mcp within 20 s (${log.trim().split('\n').slice(-6).join(' | ') || 'no output'})`);
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    // If the child dies mid-run, say so instead of reporting a list of failed requests. The
+    // request it dropped usually rejects before its 'exit' event, so give that event a moment
+    // and let the exit reason replace the fetch error.
+    const run = fn(base).catch(async (err) => {
+      const gone = await Promise.race([exited.then(() => true), new Promise((r) => setTimeout(r, 1000, false))]);
+      throw gone ? new Error(exitReason(port)) : err;
+    });
+    await Promise.race([
+      run,
+      exited.then(() => { if (!stopping) throw new Error(exitReason(port)); }),
+    ]);
+  } finally {
+    stopping = true;
+    if (child && child.exitCode === null) child.kill('SIGTERM');
+  }
+}
+
+if (require.main === module) {
+  const results = [];
+  const check = (ok, name, detail = '') => results.push({ ok: !!ok, name, detail });
   (async () => {
-    let port = 0;
     try {
-      // Node's own MODULE_NOT_FOUND trace is too long for the log tail to keep the path.
-      if (!existsSync(join(ROOT, 'dist', 'server', 'entry.mjs'))) throw new Error('dist/server/entry.mjs is missing; run npm run build first');
-      port = await freePort();
-      const base = `http://127.0.0.1:${port}`;
-      child = spawn(process.execPath, ['dist/server/entry.mjs'], {
-        cwd: ROOT,
-        env: { ...process.env, HOST: '127.0.0.1', PORT: String(port) },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      child.stdout.on('data', (chunk) => { log += chunk; });
-      child.stderr.on('data', (chunk) => { log += chunk; });
-      const exited = new Promise((resolve) => child.once('exit', resolve));
-      // Ready means our child answers initialize; anything else on the port is not the server under test.
-      for (let i = 0; ; i++) {
-        if (child.exitCode !== null || child.signalCode !== null) throw new Error(exitReason(port));
-        try {
-          const res = await rpc(base, 0, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'psindex-test', version: '1.0.0' } });
-          if (res.body?.result?.serverInfo?.name === 'psindex') break;
-        } catch { /* not up yet */ }
-        if (i === 79) throw new Error(`server did not answer on ${base}/mcp within 20 s (${log.trim().split('\n').slice(-6).join(' | ') || 'no output'})`);
-        await new Promise((r) => setTimeout(r, 250));
-      }
-      // If the child dies mid-run, say so instead of reporting a list of failed requests. The
-      // request it dropped usually rejects before its 'exit' event, so give that event a moment
-      // and let the exit reason replace the fetch error.
-      const run = runMcp(base, check).catch(async (err) => {
-        const gone = await Promise.race([exited.then(() => true), new Promise((r) => setTimeout(r, 1000, false))]);
-        throw gone ? new Error(exitReason(port)) : err;
-      });
-      await Promise.race([
-        run,
-        exited.then(() => { if (!stopping) throw new Error(exitReason(port)); }),
-      ]);
+      await withServer({}, (base) => runMcp(base, check));
+      await withServer({ PSINDEX_MCP_RATE_LIMIT: '3', PSINDEX_MCP_RATE_WINDOW_MS: '60000' }, (base) => runRateLimit(base, check));
     } catch (e) {
       check(false, 'mcp harness', e.message);
-    } finally {
-      stopping = true;
-      if (child && child.exitCode === null) child.kill('SIGTERM');
     }
     for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.detail ? `  (${r.detail})` : ''}`);
     const failed = results.filter((r) => !r.ok).length;

@@ -4,7 +4,9 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -67,6 +69,61 @@ def parse_dependencies(atom):
 
 
 GALLERY = "https://www.powershellgallery.com/api/v2"
+GALLERY_MAX_PAGES = 50
+
+
+def _local_name(tag):
+    """Strip the Clark-notation XML namespace prefix (`{ns}name` -> `name`)."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _is_gallery_url(url):
+    """True only for HTTPS URLs on powershellgallery.com (or a subdomain) without embedded credentials."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or parsed.username is not None or parsed.password is not None:
+        return False
+    return host == "powershellgallery.com" or host.endswith(".powershellgallery.com")
+
+
+def _parse_gallery_page(body, base_url):
+    """Return `(latest_version, next_url)` from one Atom feed page.
+
+    Parses each `<entry>` independently so an entry missing `<d:Version>` or `<d:IsLatestVersion>`
+    can never shift subsequent entries out of alignment.
+    """
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as e:
+        print(f"  PowerShell Gallery XML parse failed: {e}")
+        return None, None
+
+    for child in root:
+        if _local_name(child.tag) != "entry":
+            continue
+        version = None
+        is_latest = None
+        for elem in child.iter():
+            local = _local_name(elem.tag)
+            if local == "Version" and version is None:
+                version = (elem.text or "").strip()
+            elif local == "IsLatestVersion" and is_latest is None:
+                is_latest = (elem.text or "").strip().lower()
+        if is_latest == "true" and version:
+            return version, None
+
+    for child in root:
+        if _local_name(child.tag) == "link" and child.attrib.get("rel") == "next":
+            href = (child.attrib.get("href") or "").strip()
+            if not href:
+                return None, None
+            next_url = urllib.parse.urljoin(base_url, href)
+            if not _is_gallery_url(next_url):
+                print(f"  PowerShell Gallery pagination rejected non-gallery URL: {next_url}")
+                return None, None
+            return None, next_url
+
+    return None, None
 
 
 def _gallery_get(url):
@@ -83,20 +140,21 @@ def _gallery_get(url):
             time.sleep(2 ** attempt)
 
 
-def gallery_latest_version(package):
+def gallery_latest_version(package, max_pages=GALLERY_MAX_PAGES):
     """The latest stable version of a PowerShell Gallery package, or None if the lookup fails."""
-    url = f"{GALLERY}/FindPackagesById()?id='{package}'"
-    while url:
+    encoded = urllib.parse.quote(package, safe=".-_")
+    url = f"{GALLERY}/FindPackagesById()?id='{encoded}'"
+    seen = set()
+    for _ in range(max_pages):
+        if not url or url in seen:
+            return None
+        seen.add(url)
         body = _gallery_get(url)
         if body is None:
             return None
-        versions = re.findall(r"<d:Version>([^<]+)</d:Version>", body)
-        latest = re.findall(r"<d:IsLatestVersion[^>]*>([^<]+)</d:IsLatestVersion>", body)
-        for version, flag in zip(versions, latest):
-            if flag == "true":
-                return version
-        nxt = re.search(r'<link rel="next" href="([^"]+)"', body)
-        url = nxt.group(1).replace("&amp;", "&") if nxt else None
+        version, url = _parse_gallery_page(body, url)
+        if version:
+            return version
     return None
 
 

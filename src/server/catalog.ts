@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { build, publicDir } from 'astro:config/server';
 import { artifactPath } from '../app/artifacts';
 import { parseSyntax, withDocumented } from '../app/powershell';
-import { prepareSource, rowOf, rowsNamed, searchHits, setDescriptions, type Loaded, descriptionsOf } from '../app/search-core';
+import { MAX_QUERY_TOKENS, prepareSource, rowOf, rowsNamed, searchHits, setDescriptions, type Loaded, descriptionsOf } from '../app/search-core';
 import { SOURCES, queryTokens } from '../app/sources';
 import type { CmdletFile, IndexShard, Row } from '../app/types';
 import { EMPTY_FILTERS } from '../app/url';
@@ -144,7 +144,9 @@ function hit(origin: string, row: Row): CmdletHit {
 export async function searchCmdlets(origin: string, query: string, module: string | undefined, limit: number): Promise<ToolResult<{ results: CmdletHit[]; truncated: boolean; namesOnly: string[] }>> {
   // The site lists every cmdlet for an empty box. A query of only punctuation has no tokens
   // (queryTokens), and the ranker would do the same. That is not a search.
-  if (!queryTokens(query).length) return { ok: false, message: 'Query needs a word with an ASCII letter or digit: cmdlet names are ASCII, so punctuation, other scripts or parameters alone (-All) match nothing.' };
+  const tokens = queryTokens(query);
+  if (!tokens.length) return { ok: false, message: 'Query needs a word with an ASCII letter or digit: cmdlet names are ASCII, so punctuation, other scripts or parameters alone (-All) match nothing.' };
+  if (tokens.length > MAX_QUERY_TOKENS) return { ok: false, message: `Query may contain at most ${MAX_QUERY_TOKENS} words.` };
   const all = await loadIndex();
   let canonical = '';
   if (module) {

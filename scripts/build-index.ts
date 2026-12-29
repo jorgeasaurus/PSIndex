@@ -7,11 +7,12 @@ import { readFile, writeFile, readdir, mkdir, rm, rename } from 'node:fs/promise
 import { createHash } from 'node:crypto';
 import { join, basename, dirname, relative } from 'node:path';
 import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { artifactPath } from '../src/app/artifacts.ts';
 import { cleanText } from './clean-text.ts';
 import type { CmdletDetail, CmdletFile, DocumentedParam, IndexShard, SourceMeta } from '../src/app/types.ts';
 
-const ROOT = new URL('..', import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const DATA = join(ROOT, 'data');
 // Build artifacts live under public/a/<build>/, where <build> is a hash of their content. A page
 // only ever asks for its own build's paths, so a tab left open across a deploy gets a 404 (and the
